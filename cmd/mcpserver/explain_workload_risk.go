@@ -177,7 +177,7 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 	findings := ranked.TopFindings
 	best := findings[0]
 	result["score_breakdown"] = map[string]any{
-		"finding": map[string]string{"id": best.ID, "package": best.Package, "container": best.Container},
+		"finding": breakdownFinding(best.Finding),
 		"points":  prioritize.ScorePoints(best.Finding, prioritize.Exposure(ranked.Exposure.Value), prioritize.BlastRadius(ranked.BlastRadius.Value), prioritize.DefaultWeights()),
 	}
 	result["exposure"] = ranked.Exposure
@@ -389,4 +389,16 @@ func uncomparedProfileNote(obj map[string]any, kind, container string) string {
 		return fmt.Sprintf("the profile is for container %q, which the workload does not have now (it may have changed since the profile was recorded), so it was not compared", container)
 	}
 	return ""
+}
+
+// breakdownFinding names the finding the score comes from, with the fields
+// that tell it apart from other copies of the package.
+func breakdownFinding(f prioritize.Finding) map[string]string {
+	out := map[string]string{"id": f.ID, "package": f.Package}
+	for k, v := range map[string]string{"version": f.Version, "package_type": f.Type, "purl": f.PURL, "container": f.Container} {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
 }
