@@ -204,7 +204,7 @@ func TestExplainWorkloadRiskMatchesWhatToFixFirst(t *testing.T) {
 
 	out := callExplain(t, &explainFixture{reports: reports}, objects, explainArgs("prod", "public", nil))
 	require.Equal(t, 1, *out.Rank)
-	require.Equal(t, map[string]string{"id": "CVE-1", "package": "openssl", "container": "app"}, out.ScoreBreakdown.Finding)
+	require.Equal(t, map[string]string{"id": "CVE-1", "package": "openssl", "version": "1.0", "container": "app"}, out.ScoreBreakdown.Finding)
 	require.Equal(t, prioritize.Points{Severity: 40, Loaded: 30, Exposure: 25, BlastRadius: 0, Fixable: 10, Total: 105}, out.ScoreBreakdown.Points)
 	require.Equal(t, "none", out.BlastRadius.Value)
 	require.Equal(t, []string{"LoadBalancer prod/public-lb"}, out.Exposure.Via)
@@ -255,6 +255,26 @@ func TestExplainWorkloadRiskPagesThroughFindings(t *testing.T) {
 	out = callExplain(t, f, objects, explainArgs("prod", "web", map[string]any{"limit": explainMaxLimit}))
 	require.Equal(t, 5, out.Returned)
 	require.Nil(t, out.NextOffset)
+}
+
+// Two Maven packages that differ only in their PURL are two findings, and the
+// breakdown names the PURL of the one the score comes from.
+func TestExplainWorkloadRiskTellsPackagesApartByPURL(t *testing.T) {
+	f := &explainFixture{reports: []*storagev1.VulnerabilityManifest{
+		imageReport("sha-1", mavenMatch("org.first"), mavenMatch("org.second")),
+		workloadReport("prod", "web", "sha-1", true, "complete", mavenMatch("org.second")),
+	}}
+	out := callExplain(t, f, []runtime.Object{deploymentWithContainer("prod", "web")}, explainArgs("prod", "web", nil))
+	require.Equal(t, 2, out.Total)
+	require.Equal(t, map[string]int{"yes": 1, "no": 1}, out.Findings.ByLoaded)
+	require.Equal(t, map[string]string{
+		"id": "CVE-parser", "package": "parser", "version": "1.0", "package_type": "java-archive",
+		"purl": "pkg:maven/org.second/parser@1.0", "container": "app",
+	}, out.ScoreBreakdown.Finding)
+	require.Equal(t, "pkg:maven/org.second/parser@1.0", out.Items[0].PURL)
+	require.Equal(t, prioritize.LoadedYes, out.Items[0].Loaded)
+	require.Equal(t, "pkg:maven/org.first/parser@1.0", out.Items[1].PURL)
+	require.Equal(t, prioritize.LoadedNo, out.Items[1].Loaded)
 }
 
 // rank_among picks the workloads the rank is counted among.
