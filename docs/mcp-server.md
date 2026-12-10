@@ -369,6 +369,60 @@ When the ranking has more workloads than `limit`, `truncated` is `true` and `nar
 }
 ```
 
+#### `explain_workload_risk`
+
+Answer "why is this workload ranked here, and what can I do about it?" for one workload. It ranks the workload exactly as `what_to_fix_first` does and then explains the result. It is read-only, never starts a scan and never applies a suggestion.
+
+The response contains:
+- `rank`, `ranked_workloads` and `score`, the same values `what_to_fix_first` gives for the same scope.
+- `score_breakdown`: the points of the workload's most urgent finding for each signal. They add up to `score`.
+- `exposure` and `blast_radius`, each with `via`, which names the objects that decided it (for example `LoadBalancer prod/web` or `ServiceAccount prod/api`).
+- `evidence.vulnerability_reports`: the stored reports that were read. `filtered` is the per-container report of loaded packages, `image` is the full image report it was paired with, and `not_filtered` is a workload report written with relevancy turned off.
+- `findings.counts` and `findings.by_loaded`, which cover every finding, and `items`, which holds one page of findings with their scores, most urgent first.
+- `hardening`: for each container profile of the workload, the changes `get_configuration_drift` suggests (for example `readOnlyRootFilesystem: true`). While a profile is not complete, the suggestions that rely on something not being observed are left out and `note` says so.
+
+A workload that has stored reports but no rank returns `rank: null` and `not_ranked_because` (for example, none of its vulnerabilities reaches `min_severity`, or it no longer exists in the cluster). A workload that has no stored report returns a `RESOURCE_NOT_FOUND` error.
+
+Container profiles are found by the `kubescape.io/workload-kind` and `kubescape.io/workload-name` labels that node-agent sets. If the profiles cannot be read (for example, without permission to list `containerprofiles` in the workload's namespace), the workload is still ranked, and `hardening.note` says why there are no suggestions.
+
+**Parameters:**
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `namespace` | string | Yes | Namespace of the workload |
+| `kind` | string | Yes | Kind of the workload, as `what_to_fix_first` names it, for example `Deployment` (case-insensitive) |
+| `name` | string | Yes | Name of the workload |
+| `min_severity` | string | No | Lowest severity to consider: `Critical`, `High` (default), `Medium`, `Low`, `Negligible` |
+| `rank_among` | string | No | `cluster` (default) ranks the workload among all workloads, as `what_to_fix_first` does with no namespace. `namespace` ranks it among the workloads of its own namespace. |
+| `limit` | number | No | Findings to return, 1 to 200 (default 20) |
+| `offset` | number | No | Findings to skip. Pass the previous response's `next_offset` to get the next page. |
+
+**Example response (shortened):**
+```json
+{
+  "workload": {"namespace": "bench", "kind": "Deployment", "name": "grafana"},
+  "rank": 1, "ranked_workloads": 23, "score": 130,
+  "score_breakdown": {
+    "finding": {"id": "CVE-2023-24531", "package": "stdlib", "container": "grafana"},
+    "points": {"severity": 40, "loaded": 30, "exposure": 25, "blast_radius": 25, "fixable": 10, "total": 130}
+  },
+  "exposure": {"value": "external", "via": ["NodePort bench/grafana"]},
+  "blast_radius": {"value": "cluster", "via": ["ServiceAccount bench/sa-admin"], "reason": "can act as cluster-admin"},
+  "findings": {"counts": {"total": 271, "critical_high": 271, "loaded": 196, "loaded_fixable": 169}, "by_loaded": {"yes": 196, "no": 75}},
+  "evidence": {"vulnerability_reports": [
+    {"namespace": "kubescape", "name": "deployment-grafana-grafana-1a2b", "kind": "filtered", "container": "grafana", "completion": "complete"},
+    {"namespace": "kubescape", "name": "grafana-grafana-11.0.0-5f6e", "kind": "image"}
+  ]},
+  "hardening": {"profiles": [
+    {"container": "grafana", "profile": "replicaset-grafana-7c9d8f-1e2f", "status": "completed", "completion": "complete",
+     "suggestions": [{"path": "spec.template.spec.containers[0].securityContext.capabilities.drop", "value": "[\"ALL\"]"}]}
+  ]},
+  "total": 271, "returned": 20, "truncated": true, "next_offset": 20,
+  "items": [
+    {"id": "CVE-2023-24531", "package": "stdlib", "version": "go1.20.4", "severity": "Critical", "fixable": true, "fixed_in": "1.21.0-0", "loaded": "yes", "container": "grafana", "score": 130}
+  ]
+}
+```
+
 ### Configuration Tools
 
 #### `list_configuration_security_scan_manifests`

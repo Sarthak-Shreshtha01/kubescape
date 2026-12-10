@@ -1,0 +1,408 @@
+package mcpserver
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	helpersv1 "github.com/kubescape/k8s-interface/instanceidhandler/v1/helpers"
+	"github.com/kubescape/kubescape/v4/core/pkg/prioritize"
+	storagev1 "github.com/kubescape/storage/pkg/apis/softwarecomposition/v1beta1"
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+type explainOutput struct {
+	Rank             *int   `json:"rank"`
+	RankedWorkloads  int    `json:"ranked_workloads"`
+	Score            int    `json:"score"`
+	NotRankedBecause string `json:"not_ranked_because"`
+	Scope            struct {
+		RankAmong   string `json:"rank_among"`
+		MinSeverity string `json:"min_severity"`
+	} `json:"scope"`
+	Workload struct {
+		Namespace string `json:"namespace"`
+		Kind      string `json:"kind"`
+		Name      string `json:"name"`
+	} `json:"workload"`
+	ScoreBreakdown struct {
+		Finding map[string]string `json:"finding"`
+		Points  prioritize.Points `json:"points"`
+	} `json:"score_breakdown"`
+	Exposure    prioritize.Signal `json:"exposure"`
+	BlastRadius prioritize.Signal `json:"blast_radius"`
+	Findings    struct {
+		Counts   prioritize.Counts `json:"counts"`
+		ByLoaded map[string]int    `json:"by_loaded"`
+	} `json:"findings"`
+	Evidence struct {
+		VulnerabilityReports []explainReport `json:"vulnerability_reports"`
+	} `json:"evidence"`
+	Hardening  explainHardening           `json:"hardening"`
+	Total      int                        `json:"total"`
+	Returned   int                        `json:"returned"`
+	Truncated  bool                       `json:"truncated"`
+	NextOffset *int                       `json:"next_offset"`
+	Items      []prioritize.ScoredFinding `json:"items"`
+	Warnings   []string                   `json:"warnings"`
+}
+
+// explainFixture is what the fake storage serves: vulnerability reports
+// and container profiles, with an optional status code for profile lists.
+type explainFixture struct {
+	reports           []*storagev1.VulnerabilityManifest
+	profiles          []*storagev1.ContainerProfile
+	profileListStatus int
+
+	mu        sync.Mutex
+	selectors []string
+}
+
+func (f *explainFixture) serve(w http.ResponseWriter, r *http.Request) {
+	const group = "/apis/spdx.softwarecomposition.kubescape.io/v1beta1/"
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.URL.Path == group+"vulnerabilitymanifests":
+		page := &storagev1.VulnerabilityManifestList{}
+		for _, m := range f.reports {
+			page.Items = append(page.Items, *m)
+		}
+		writeExposureManifestPage(w, page)
+	case strings.HasPrefix(r.URL.Path, group+"namespaces/") && strings.Contains(r.URL.Path, "/containerprofiles"):
+		parts := strings.Split(strings.TrimPrefix(r.URL.Path, group+"namespaces/"), "/")
+		namespace := parts[0]
+		if len(parts) == 2 {
+			f.mu.Lock()
+			f.selectors = append(f.selectors, r.URL.Query().Get("labelSelector"))
+			f.mu.Unlock()
+			if f.profileListStatus != 0 {
+				reason := metav1.StatusReasonInternalError
+				if f.profileListStatus == http.StatusForbidden {
+					reason = metav1.StatusReasonForbidden
+				}
+				w.WriteHeader(f.profileListStatus)
+				_ = json.NewEncoder(w).Encode(metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"}, Status: metav1.StatusFailure, Code: int32(f.profileListStatus), Reason: reason, Message: string(reason)})
+				return
+			}
+			list := &storagev1.ContainerProfileList{TypeMeta: metav1.TypeMeta{APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1", Kind: "ContainerProfileList"}}
+			for _, p := range f.profiles {
+				if p.Namespace == namespace && strings.Contains(r.URL.Query().Get("labelSelector"), p.Labels[helpersv1.RelatedNameMetadataKey]) {
+					// A list carries metadata only, as storage serves it.
+					list.Items = append(list.Items, storagev1.ContainerProfile{ObjectMeta: p.ObjectMeta})
+				}
+			}
+			_ = json.NewEncoder(w).Encode(list)
+			return
+		}
+		for _, p := range f.profiles {
+			if p.Namespace == namespace && p.Name == parts[2] {
+				out := p.DeepCopy()
+				out.TypeMeta = metav1.TypeMeta{APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1", Kind: "ContainerProfile"}
+				_ = json.NewEncoder(w).Encode(out)
+				return
+			}
+		}
+		http.NotFound(w, r)
+	default:
+		http.Error(w, "unexpected path "+r.URL.Path, http.StatusBadRequest)
+	}
+}
+
+func callExplainRaw(t *testing.T, f *explainFixture, objects []runtime.Object, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	ksServer := newHTTPVulnerabilityExposureServer(t, f.serve, objects...)
+	createExplainWorkloadRiskTool(ksServer)
+	return registeredToolResult(t, dispatchRegisteredTool(t, ksServer, "explain_workload_risk", args))
+}
+
+func callExplain(t *testing.T, f *explainFixture, objects []runtime.Object, args map[string]any) explainOutput {
+	t.Helper()
+	result := callExplainRaw(t, f, objects, args)
+	require.False(t, result.IsError, toolResultText(t, result))
+	var out explainOutput
+	require.NoError(t, json.Unmarshal([]byte(toolResultText(t, result)), &out))
+	return out
+}
+
+func explainArgs(ns, name string, extra map[string]any) map[string]any {
+	args := map[string]any{"namespace": ns, "kind": "Deployment", "name": name}
+	for k, v := range extra {
+		args[k] = v
+	}
+	return args
+}
+
+// deploymentWithContainer is a Deployment whose pod template has one
+// container named app, so its profile can be compared with it.
+func deploymentWithContainer(ns, name string) *unstructured.Unstructured {
+	d := unstructuredDeployment(ns, name, map[string]any{"app": name})
+	_ = unstructured.SetNestedSlice(d.Object, []any{map[string]any{"name": "app", "image": "nginx"}}, "spec", "template", "spec", "containers")
+	return d
+}
+
+// containerProfile is the profile node-agent writes for container app of a
+// Deployment; status and completion are its annotations, omitted when empty.
+func containerProfile(ns, workload, status, completion string, capabilities ...string) *storagev1.ContainerProfile {
+	p := &storagev1.ContainerProfile{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: ns,
+			Name:      "replicaset-" + workload + "-5d8f-app",
+			Labels: map[string]string{
+				helpersv1.RelatedKindMetadataKey:   "Deployment",
+				helpersv1.RelatedNameMetadataKey:   workload,
+				helpersv1.ContainerNameMetadataKey: "app",
+			},
+			Annotations: map[string]string{},
+		},
+		Spec: storagev1.ContainerProfileSpec{Capabilities: capabilities},
+	}
+	if status != "" {
+		p.Annotations[helpersv1.StatusMetadataKey] = status
+	}
+	if completion != "" {
+		p.Annotations[helpersv1.CompletionMetadataKey] = completion
+	}
+	return p
+}
+
+// The answer gives the same rank and score as what_to_fix_first, and the
+// points per signal add up to the score.
+func TestExplainWorkloadRiskMatchesWhatToFixFirst(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "public", "sha-1", true, "complete", wtffMatch("CVE-1", "Critical", "openssl", "3.0.1")),
+		imageReport("sha-1", wtffMatch("CVE-1", "Critical", "openssl", "3.0.1"), wtffMatch("CVE-2", "High", "curl", "")),
+		workloadReport("prod", "internal", "sha-2", false, "", wtffMatch("CVE-1", "Critical", "openssl", "")),
+	}
+	objects := []runtime.Object{
+		deploymentWithContainer("prod", "public"),
+		deploymentWithContainer("prod", "internal"),
+		unstructuredServiceWithSelector("prod", "public-lb", "LoadBalancer", map[string]any{"app": "public"}),
+	}
+	ranking := callWhatToFixFirst(t, reports, objects, map[string]any{})
+	require.Len(t, ranking.Items, 2)
+
+	for _, item := range ranking.Items {
+		out := callExplain(t, &explainFixture{reports: reports}, objects, explainArgs("prod", item.Workload.Name, nil))
+		require.NotNil(t, out.Rank)
+		require.Equal(t, item.Rank, *out.Rank, item.Workload.Name)
+		require.Equal(t, item.Score, out.Score, item.Workload.Name)
+		require.Equal(t, 2, out.RankedWorkloads)
+		require.Equal(t, item.Exposure, out.Exposure)
+		require.Equal(t, item.BlastRadius, out.BlastRadius)
+		require.Equal(t, item.Findings, out.Findings.Counts)
+		p := out.ScoreBreakdown.Points
+		require.Equal(t, out.Score, p.Total)
+		require.Equal(t, p.Total, p.Severity+p.Loaded+p.Exposure+p.BlastRadius+p.Fixable)
+		require.Equal(t, "all namespaces", out.Scope.RankAmong)
+	}
+
+	out := callExplain(t, &explainFixture{reports: reports}, objects, explainArgs("prod", "public", nil))
+	require.Equal(t, 1, *out.Rank)
+	require.Equal(t, map[string]string{"id": "CVE-1", "package": "openssl", "container": "app"}, out.ScoreBreakdown.Finding)
+	require.Equal(t, prioritize.Points{Severity: 40, Loaded: 30, Exposure: 25, BlastRadius: 0, Fixable: 10, Total: 105}, out.ScoreBreakdown.Points)
+	require.Equal(t, "none", out.BlastRadius.Value)
+	require.Equal(t, []string{"LoadBalancer prod/public-lb"}, out.Exposure.Via)
+	require.Equal(t, map[string]int{"yes": 1, "no": 1}, out.Findings.ByLoaded)
+	// The evidence names the filtered report and the image report it was
+	// paired with, and nothing of the other workload.
+	require.Equal(t, []explainReport{
+		{Namespace: "kubescape", Name: "deployment-public-app", Kind: "filtered", Container: "app", Completion: "complete"},
+		{Namespace: "kubescape", Name: "image-sha-1", Kind: "image"},
+	}, out.Evidence.VulnerabilityReports)
+}
+
+// Every finding can be read a page at a time; counts cover all of them.
+func TestExplainWorkloadRiskPagesThroughFindings(t *testing.T) {
+	var matches []storagev1.Match
+	for _, id := range []string{"CVE-a", "CVE-b", "CVE-c", "CVE-d", "CVE-e"} {
+		matches = append(matches, wtffMatch(id, "High", "pkg-"+id, ""))
+	}
+	matches[3].Vulnerability.Severity = "Critical"
+	f := &explainFixture{reports: []*storagev1.VulnerabilityManifest{workloadReport("prod", "web", "sha-1", false, "", matches...)}}
+	objects := []runtime.Object{deploymentWithContainer("prod", "web")}
+
+	var seen []string
+	offset := 0
+	for page := 0; page < 10; page++ {
+		out := callExplain(t, f, objects, explainArgs("prod", "web", map[string]any{"limit": 2, "offset": offset}))
+		require.Equal(t, 5, out.Total)
+		require.Equal(t, 5, out.Findings.Counts.Total)
+		for _, it := range out.Items {
+			seen = append(seen, it.ID)
+		}
+		if out.NextOffset == nil {
+			require.False(t, out.Truncated)
+			break
+		}
+		require.True(t, out.Truncated)
+		offset = *out.NextOffset
+	}
+	require.Equal(t, []string{"CVE-d", "CVE-a", "CVE-b", "CVE-c", "CVE-e"}, seen, "most urgent first, each finding once")
+
+	out := callExplain(t, f, objects, explainArgs("prod", "web", map[string]any{"offset": 99}))
+	require.Equal(t, 5, out.Total)
+	require.Equal(t, 0, out.Returned)
+	require.Empty(t, out.Items)
+	require.False(t, out.Truncated)
+	require.Nil(t, out.NextOffset)
+
+	out = callExplain(t, f, objects, explainArgs("prod", "web", map[string]any{"limit": explainMaxLimit}))
+	require.Equal(t, 5, out.Returned)
+	require.Nil(t, out.NextOffset)
+}
+
+// rank_among picks the workloads the rank is counted among.
+func TestExplainWorkloadRiskRankAmong(t *testing.T) {
+	f := &explainFixture{reports: []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "a", "sha-a", false, "", wtffMatch("CVE-a", "Critical", "p", "")),
+		workloadReport("dev", "b", "sha-b", false, "", wtffMatch("CVE-b", "High", "p", "")),
+	}}
+	objects := []runtime.Object{deploymentWithContainer("prod", "a"), deploymentWithContainer("dev", "b")}
+
+	out := callExplain(t, f, objects, explainArgs("dev", "b", nil))
+	require.Equal(t, 2, *out.Rank)
+	require.Equal(t, 2, out.RankedWorkloads)
+
+	out = callExplain(t, f, objects, explainArgs("dev", "b", map[string]any{"rank_among": "Namespace"}))
+	require.Equal(t, 1, *out.Rank)
+	require.Equal(t, 1, out.RankedWorkloads)
+	require.Equal(t, "dev", out.Scope.RankAmong)
+}
+
+// A workload with no report is an error that says where to look; the kind
+// is matched whatever its case.
+func TestExplainWorkloadRiskUnknownWorkload(t *testing.T) {
+	f := &explainFixture{reports: []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-1", false, "", wtffMatch("CVE-1", "Critical", "p", "")),
+	}}
+	objects := []runtime.Object{deploymentWithContainer("prod", "web")}
+
+	for _, args := range []map[string]any{
+		explainArgs("prod", "nope", nil),
+		explainArgs("dev", "web", nil),
+		{"namespace": "prod", "kind": "StatefulSet", "name": "web"},
+	} {
+		result := callExplainRaw(t, f, objects, args)
+		require.True(t, result.IsError, args)
+		toolErr := toolErrorOf(t, result)
+		require.Equal(t, ErrCodeResourceNotFound, toolErr.Code)
+		require.Contains(t, toolErr.Message, "what_to_fix_first")
+	}
+
+	out := callExplain(t, f, objects, map[string]any{"namespace": "prod", "kind": "deployment", "name": "web"})
+	require.Equal(t, 1, *out.Rank)
+	require.Equal(t, "Deployment", out.Workload.Kind)
+}
+
+// A workload with reports but no rank says why, instead of failing.
+func TestExplainWorkloadRiskNotRanked(t *testing.T) {
+	f := &explainFixture{reports: []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-1", false, "", wtffMatch("CVE-1", "Medium", "p", "")),
+		workloadReport("prod", "gone", "sha-2", false, "", wtffMatch("CVE-2", "Critical", "p", "")),
+	}}
+	objects := []runtime.Object{deploymentWithContainer("prod", "web")}
+
+	out := callExplain(t, f, objects, explainArgs("prod", "web", nil))
+	require.Nil(t, out.Rank)
+	require.Contains(t, out.NotRankedBecause, "min_severity")
+	require.Empty(t, out.Items)
+	require.Len(t, out.Evidence.VulnerabilityReports, 1)
+
+	out = callExplain(t, f, objects, explainArgs("prod", "web", map[string]any{"min_severity": "Medium"}))
+	require.NotNil(t, out.Rank)
+
+	// Its report is stored, but the workload itself is not in the cluster.
+	out = callExplain(t, f, objects, explainArgs("prod", "gone", nil))
+	require.Nil(t, out.Rank)
+	require.Contains(t, out.NotRankedBecause, "could not be resolved live")
+}
+
+// Hardening comes from the workload's container profiles, compared with
+// the live workload as get_configuration_drift compares them.
+func TestExplainWorkloadRiskHardening(t *testing.T) {
+	reports := []*storagev1.VulnerabilityManifest{
+		workloadReport("prod", "web", "sha-1", false, "", wtffMatch("CVE-1", "Critical", "p", "")),
+	}
+	objects := []runtime.Object{deploymentWithContainer("prod", "web")}
+
+	t.Run("complete profile", func(t *testing.T) {
+		f := &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{
+			containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full),
+			containerProfile("prod", "other", helpersv1.Completed, helpersv1.Full),
+		}}
+		out := callExplain(t, f, objects, explainArgs("prod", "web", nil))
+		require.Len(t, out.Hardening.Profiles, 1)
+		h := out.Hardening.Profiles[0]
+		require.Equal(t, "replicaset-web-5d8f-app", h.Profile)
+		require.Equal(t, "app", h.Container)
+		require.Equal(t, []explainSuggestion{
+			{Path: "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", Value: "true"},
+			{Path: "spec.template.spec.containers[0].securityContext.capabilities.drop", Value: `["ALL"]`},
+		}, h.Suggestions)
+		require.Empty(t, h.Note)
+		require.Equal(t, []string{"kubescape.io/workload-kind=Deployment,kubescape.io/workload-name=web"}, f.selectors)
+	})
+
+	t.Run("profile still learning", func(t *testing.T) {
+		f := &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{
+			containerProfile("prod", "web", "ready", helpersv1.Partial, "CHOWN"),
+		}}
+		out := callExplain(t, f, objects, explainArgs("prod", "web", nil))
+		require.Len(t, out.Hardening.Profiles, 1)
+		h := out.Hardening.Profiles[0]
+		require.Contains(t, h.Note, "not complete")
+		// Dropping capabilities it was never seen using does not rely on
+		// the profile being complete.
+		require.Equal(t, []explainSuggestion{
+			{Path: "spec.template.spec.containers[0].securityContext.capabilities.drop", Value: `["NET_ADMIN","SYS_ADMIN"]`},
+		}, h.Suggestions)
+	})
+
+	t.Run("no profile", func(t *testing.T) {
+		out := callExplain(t, &explainFixture{reports: reports}, objects, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles)
+		require.Contains(t, out.Hardening.Note, "no container profile is stored")
+	})
+
+	t.Run("profiles forbidden", func(t *testing.T) {
+		f := &explainFixture{reports: reports, profileListStatus: http.StatusForbidden}
+		out := callExplain(t, f, objects, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles)
+		require.Contains(t, out.Hardening.Note, "forbidden")
+		require.NotNil(t, out.Rank, "the ranking does not need the profiles")
+	})
+
+	t.Run("profiles unreadable", func(t *testing.T) {
+		f := &explainFixture{reports: reports, profileListStatus: http.StatusInternalServerError}
+		out := callExplain(t, f, objects, explainArgs("prod", "web", nil))
+		require.Contains(t, out.Hardening.Note, "could not be listed")
+		require.Len(t, out.Warnings, 1)
+		require.Contains(t, out.Warnings[0], "listing container profiles")
+	})
+}
+
+func TestExplainWorkloadRiskRejectsBadArguments(t *testing.T) {
+	f := &explainFixture{}
+	for _, args := range []map[string]any{
+		{},
+		{"namespace": "prod", "kind": "Deployment"},
+		{"namespace": "prod", "name": "web"},
+		{"kind": "Deployment", "name": "web"},
+		explainArgs("prod", "web", map[string]any{"limit": 0}),
+		explainArgs("prod", "web", map[string]any{"limit": explainMaxLimit + 1}),
+		explainArgs("prod", "web", map[string]any{"offset": -1}),
+		explainArgs("prod", "web", map[string]any{"offset": 1.5}),
+		explainArgs("prod", "web", map[string]any{"min_severity": "urgent"}),
+		explainArgs("prod", "web", map[string]any{"rank_among": "fleet"}),
+	} {
+		result := callExplainRaw(t, f, nil, args)
+		require.True(t, result.IsError, args)
+		require.Equal(t, ErrCodeInvalidArgument, toolErrorOf(t, result).Code, args)
+	}
+}
