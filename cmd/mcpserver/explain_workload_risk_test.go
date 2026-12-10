@@ -53,10 +53,12 @@ type explainOutput struct {
 	Warnings   []string                   `json:"warnings"`
 }
 
-// explainFixture is what the fake storage serves: vulnerability reports
-// and container profiles, with an optional status code for profile lists.
+// explainFixture is what the fake storage serves: vulnerability reports,
+// their summaries and container profiles, with an optional status code for
+// profile lists.
 type explainFixture struct {
 	reports           []*storagev1.VulnerabilityManifest
+	summaries         []storagev1.VulnerabilityManifestSummary
 	profiles          []*storagev1.ContainerProfile
 	profileListStatus int
 
@@ -74,6 +76,9 @@ func (f *explainFixture) serve(w http.ResponseWriter, r *http.Request) {
 			page.Items = append(page.Items, *m)
 		}
 		writeExposureManifestPage(w, page)
+	case r.URL.Path == group+"vulnerabilitymanifestsummaries":
+		list := &storagev1.VulnerabilityManifestSummaryList{TypeMeta: metav1.TypeMeta{APIVersion: "spdx.softwarecomposition.kubescape.io/v1beta1", Kind: "VulnerabilityManifestSummaryList"}, Items: f.summaries}
+		_ = json.NewEncoder(w).Encode(list)
 	case strings.HasPrefix(r.URL.Path, group+"namespaces/") && strings.Contains(r.URL.Path, "/containerprofiles"):
 		parts := strings.Split(strings.TrimPrefix(r.URL.Path, group+"namespaces/"), "/")
 		namespace := parts[0]
@@ -275,6 +280,53 @@ func TestExplainWorkloadRiskTellsPackagesApartByPURL(t *testing.T) {
 	require.Equal(t, prioritize.LoadedYes, out.Items[0].Loaded)
 	require.Equal(t, "pkg:maven/org.first/parser@1.0", out.Items[1].PURL)
 	require.Equal(t, prioritize.LoadedNo, out.Items[1].Loaded)
+}
+
+// With relevancy off, kubevuln stores only the image's report and links the
+// workload to it through a VulnerabilityManifestSummary. Such a workload is
+// explained like any other, and the evidence names the summary.
+func TestExplainWorkloadRiskWorkloadKnownOnlyThroughItsSummary(t *testing.T) {
+	image := kubevulnImageReport("registry-example-com-web-1-0-abc", "sha-web", wtffMatch("CVE-1", "Critical", "openssl", "3.0.1"))
+	f := &explainFixture{
+		reports:   []*storagev1.VulnerabilityManifest{image},
+		summaries: []storagev1.VulnerabilityManifestSummary{manifestSummary("prod", "deployment", "web", "app", image.Name, "")},
+	}
+	objects := []runtime.Object{deploymentWithContainer("prod", "web")}
+	out := callExplain(t, f, objects, explainArgs("prod", "web", nil))
+	require.NotNil(t, out.Rank)
+	require.Equal(t, 1, *out.Rank)
+	require.Empty(t, out.Warnings)
+	require.Equal(t, []explainReport{{
+		Namespace: "kubescape", Name: image.Name, Kind: "image", Container: "app",
+		Via: "VulnerabilityManifestSummary prod/deployment-web-app",
+	}}, out.Evidence.VulnerabilityReports)
+	require.Equal(t, map[string]int{"unknown": 1}, out.Findings.ByLoaded)
+	require.Equal(t, loadedReasonImageOnly, out.Items[0].LoadedReason)
+
+	// The same workload in what_to_fix_first has the same rank and score.
+	wtff := whatToFixFirstWithSummaries(t, f.reports, summaryList(f.summaries...), objects, map[string]any{})
+	require.Len(t, wtff.Items, 1)
+	require.Equal(t, wtff.Items[0].Score, out.Score)
+
+	// A summary whose image report is not stored: the workload is known, not
+	// ranked, and the answer says which report is missing.
+	f = &explainFixture{summaries: []storagev1.VulnerabilityManifestSummary{manifestSummary("prod", "deployment", "web", "app", "gone", "")}}
+	out = callExplain(t, f, objects, explainArgs("prod", "web", nil))
+	require.Nil(t, out.Rank)
+	require.Contains(t, out.NotRankedBecause, "kubescape/gone, named by prod/deployment-web-app")
+	require.True(t, out.Evidence.VulnerabilityReports[0].Missing)
+
+	// A container with a report of its own is explained from that report;
+	// its summary adds nothing.
+	filtered := workloadReport("prod", "web", "sha-web", true, "complete", wtffMatch("CVE-1", "Critical", "openssl", "3.0.1"))
+	f = &explainFixture{
+		reports:   []*storagev1.VulnerabilityManifest{filtered, image},
+		summaries: []storagev1.VulnerabilityManifestSummary{manifestSummary("prod", "deployment", "web", "app", image.Name, filtered.Name)},
+	}
+	out = callExplain(t, f, objects, explainArgs("prod", "web", nil))
+	for _, r := range out.Evidence.VulnerabilityReports {
+		require.Empty(t, r.Via, "the summary is not used when the container has its own report")
+	}
 }
 
 // rank_among picks the workloads the rank is counted among.

@@ -128,10 +128,10 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 		return toolErr
 	}
 
-	reports, w, found := workloadReports(r.manifests, want)
+	reports, w, found := workloadReports(r.manifests, r.summaries, want)
 	if !found {
 		return mcpToolError(ErrCodeResourceNotFound,
-			fmt.Sprintf("no stored vulnerability report names workload %s %s/%s; what_to_fix_first and list_vulnerability_manifests (level workload) list the workloads Kubescape has reports for", want.Kind, want.Namespace, want.Name),
+			fmt.Sprintf("no stored vulnerability report or VulnerabilityManifestSummary names workload %s %s/%s; what_to_fix_first and list_vulnerability_manifests (level workload) list the workloads Kubescape has reports for", want.Kind, want.Namespace, want.Name),
 			map[string]any{"namespace": want.Namespace, "kind": want.Kind, "name": want.Name})
 	}
 
@@ -151,6 +151,9 @@ func (ksServer *KubescapeMcpserver) explainWorkloadRisk(ctx context.Context, wan
 	if ranked == nil {
 		// It has reports but is not ranked: say why, rather than guessing.
 		reason := fmt.Sprintf("none of its stored vulnerabilities is %s or more severe; lower min_severity to include them", minSeverity)
+		if missing := missingSummaryImages(reports); len(missing) > 0 {
+			reason = fmt.Sprintf("the image report its VulnerabilityManifestSummary names is not stored (%s), so it has no findings to rank", strings.Join(missing, ", "))
+		}
 		if r.c != nil {
 			for _, u := range r.c.unresolvedWorkloads {
 				if u == w {
@@ -214,28 +217,43 @@ type explainReport struct {
 	Namespace string `json:"namespace"`
 	Name      string `json:"name"`
 	// Kind is filtered (only the packages loaded at runtime), not_filtered
-	// (a workload report with relevancy off) or image (the image's full report).
+	// (a workload report that is not filtered) or image (the image's full
+	// report).
 	Kind       string `json:"kind"`
 	Container  string `json:"container,omitempty"`
 	Completion string `json:"completion,omitempty"`
+	// Via names the VulnerabilityManifestSummary that links the workload to
+	// an image report, when the workload has no report of its own.
+	Via string `json:"via,omitempty"`
+	// Missing is true when that summary names an image report that is not
+	// stored.
+	Missing bool `json:"missing,omitempty"`
 }
 
 // workloadReports returns the reports of the workload named by want, and
-// the full image reports its filtered reports are paired with, as
-// findingsFromManifests pairs them. The kind is matched case-insensitively;
-// w is the workload as the reports name it.
-func workloadReports(items []storagev1beta1.VulnerabilityManifest, want vulnexposure.Workload) ([]explainReport, vulnexposure.Workload, bool) {
+// the workload as the reports name it. A container with a report of its own
+// lists it, and the image report a filtered report was paired with. A
+// container without one, which kubevuln links to its image's report only
+// through a VulnerabilityManifestSummary (relevancy off, or its runtime
+// profile not ready yet), lists that image report with the summary as via.
+func workloadReports(items []storagev1beta1.VulnerabilityManifest, summaries []storagev1beta1.VulnerabilityManifestSummary, want vulnexposure.Workload) ([]explainReport, vulnexposure.Workload, bool) {
+	matches := func(mw vulnexposure.Workload) bool {
+		return mw.Namespace == want.Namespace && mw.Name == want.Name && strings.EqualFold(mw.Kind, want.Kind)
+	}
 	var w vulnexposure.Workload
 	found := false
 	images := map[string]bool{}
+	covered := map[string]bool{}
 	var out []explainReport
 	for i := range items {
 		m := &items[i]
 		mw, isWorkload := workloadFromManifest(m)
-		if !isWorkload || mw.Namespace != want.Namespace || mw.Name != want.Name || !strings.EqualFold(mw.Kind, want.Kind) {
+		if !isWorkload || !matches(mw) {
 			continue
 		}
 		w, found = mw, true
+		container := m.Annotations[manifestContainerAnnotation]
+		covered[container] = true
 		kind := "not_filtered"
 		if m.Labels[manifestContextLabel] == manifestContextFiltered {
 			kind = "filtered"
@@ -243,7 +261,7 @@ func workloadReports(items []storagev1beta1.VulnerabilityManifest, want vulnexpo
 				images[id] = true
 			}
 		}
-		out = append(out, explainReport{Namespace: m.Namespace, Name: m.Name, Kind: kind, Container: m.Annotations[manifestContainerAnnotation], Completion: m.Annotations[manifestCompletionAnnot]})
+		out = append(out, explainReport{Namespace: m.Namespace, Name: m.Name, Kind: kind, Container: container, Completion: m.Annotations[manifestCompletionAnnot]})
 	}
 	for i := range items {
 		m := &items[i]
@@ -251,13 +269,50 @@ func workloadReports(items []storagev1beta1.VulnerabilityManifest, want vulnexpo
 			out = append(out, explainReport{Namespace: m.Namespace, Name: m.Name, Kind: "image"})
 		}
 	}
+	stored := make(map[string]bool, len(items))
+	for i := range items {
+		stored[items[i].Namespace+"/"+items[i].Name] = true
+	}
+	for i := range summaries {
+		s := &summaries[i]
+		sw, isWorkload := workloadFromWlidAnnotation(s.Annotations)
+		container := s.Annotations[manifestContainerAnnotation]
+		if !isWorkload || !matches(sw) || covered[container] {
+			continue
+		}
+		if !found {
+			w, found = sw, true
+		}
+		covered[container] = true
+		ref := s.Spec.Vulnerabilities.ImageVulnerabilitiesObj
+		out = append(out, explainReport{
+			Namespace: ref.Namespace, Name: ref.Name, Kind: "image", Container: container,
+			Via:     fmt.Sprintf("VulnerabilityManifestSummary %s/%s", s.Namespace, s.Name),
+			Missing: ref.Name == "" || !stored[ref.Namespace+"/"+ref.Name],
+		})
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Kind != out[j].Kind {
 			return out[i].Kind < out[j].Kind
 		}
-		return out[i].Name < out[j].Name
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Container < out[j].Container
 	})
 	return out, w, found
+}
+
+// missingSummaryImages names the image reports that a summary points to and
+// that are not stored.
+func missingSummaryImages(reports []explainReport) []string {
+	var out []string
+	for _, r := range reports {
+		if r.Missing {
+			out = append(out, fmt.Sprintf("%s/%s, named by %s", r.Namespace, r.Name, strings.TrimPrefix(r.Via, "VulnerabilityManifestSummary ")))
+		}
+	}
+	return out
 }
 
 // explainHardening is the hardening part of the answer: one entry per
