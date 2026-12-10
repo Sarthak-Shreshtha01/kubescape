@@ -33,6 +33,7 @@ const (
 
 	loadedReasonRelevancyOff = "the workload's report is not filtered (relevancy is off), so Kubescape does not know which packages are loaded"
 	loadedReasonProfiling    = "runtime profiling of this container is not complete, so a package not seen loaded yet may still be loaded"
+	loadedReasonPURL         = "the two reports name this package with different PURLs, or one of them without a PURL, so they cannot be matched for it"
 )
 
 const whatToFixFirstNote = "The score adds points per signal (proposal Fix What Matters, section 7.3). " +
@@ -273,8 +274,12 @@ func (ksServer *KubescapeMcpserver) whatToFixFirst(ctx context.Context, namespac
 // per image, a full report with every vulnerability. A vulnerability in the
 // full report is "yes" when the filtered report has it, "no" when it does not
 // and that report is complete, and "unknown" while the container is still
-// being profiled. A workload report that is not filtered (relevancy turned
-// off) gives "unknown" for all its findings.
+// being profiled. A vulnerability only the filtered report holds (from a scan
+// with a newer database, say) is ranked as "yes". A workload report that is
+// not filtered (relevancy turned off) gives "unknown" for all its findings.
+//
+// A package is the same in both reports when its CVE, name, version, type and
+// PURL match (see loadedState).
 func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespace string, minSeverity vulnexposure.Severity) (map[vulnexposure.Workload][]prioritize.Finding, []string) {
 	fullByImage := map[string]*storagev1beta1.VulnerabilityManifest{}
 	for i := range items {
@@ -287,9 +292,6 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 		}
 	}
 
-	// Two copies of a package (say, Go's stdlib in two binaries) can carry
-	// the same CVE at different versions; only the loaded copy is "yes".
-	type matchKey struct{ id, pkg, version string }
 	out := map[vulnexposure.Workload][]prioritize.Finding{}
 	var missingFull []string
 	for i := range items {
@@ -311,10 +313,6 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 			continue
 		}
 
-		loaded := map[matchKey]bool{}
-		for _, match := range m.Spec.Payload.Matches {
-			loaded[matchKey{match.Vulnerability.ID, match.Artifact.Name, match.Artifact.Version}] = true
-		}
 		full := fullByImage[m.Annotations[manifestImageIDAnnotation]]
 		if full == nil {
 			// Only the loaded part is known: rank it, and say the rest is missing.
@@ -326,19 +324,26 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 			}
 			continue
 		}
+		pair := newReportPair(m.Spec.Payload.Matches, full.Spec.Payload.Matches)
 		notLoaded := prioritize.LoadedNo
 		if m.Annotations[manifestCompletionAnnot] != manifestCompletionComplete {
 			notLoaded = prioritize.LoadedUnknown
 		}
 		for _, match := range full.Spec.Payload.Matches {
-			state := notLoaded
-			if loaded[matchKey{match.Vulnerability.ID, match.Artifact.Name, match.Artifact.Version}] {
-				state = prioritize.LoadedYes
-			}
+			state, reason := pair.loadedState(match, notLoaded)
 			if f, ok := findingFromMatch(match, minSeverity, container, state); ok {
-				if state == prioritize.LoadedUnknown {
-					f.LoadedReason = loadedReasonProfiling
-				}
+				f.LoadedReason = reason
+				out[w] = append(out[w], f)
+			}
+		}
+		// What only the filtered report holds is still ranked: a newer scan's
+		// CVE, or a package the full report names under another PURL (whose
+		// own entry is then "unknown").
+		for _, match := range m.Spec.Payload.Matches {
+			if pair.inFull[loadedKey(match)] {
+				continue
+			}
+			if f, ok := findingFromMatch(match, minSeverity, container, prioritize.LoadedYes); ok {
 				out[w] = append(out[w], f)
 			}
 		}
@@ -352,6 +357,80 @@ func findingsFromManifests(items []storagev1beta1.VulnerabilityManifest, namespa
 	return out, notes
 }
 
+// loadedKey identifies a vulnerable package in both reports. kubevuln builds
+// the filtered report from packages of the image's SBOM, so a package keeps
+// its PURL in both. Two copies of a package (say, Go's stdlib in two
+// binaries) can carry the same CVE at different versions, and two Maven
+// artifacts can share a name and version under different group IDs; only the
+// loaded one is "yes".
+func loadedKey(m storagev1beta1.Match) [5]string {
+	return [5]string{m.Vulnerability.ID, m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type), m.Artifact.PURL}
+}
+
+// packageKey is loadedKey without the PURL.
+func packageKey(m storagev1beta1.Match) [4]string {
+	return [4]string{m.Vulnerability.ID, m.Artifact.Name, m.Artifact.Version, string(m.Artifact.Type)}
+}
+
+// reportPair indexes a workload's filtered report against its image's full
+// report.
+type reportPair struct {
+	loaded       map[[5]string]bool
+	inFull       map[[5]string]bool
+	filteredPURL map[[4]string][]string
+	fullPURL     map[[4]string]map[string]bool
+}
+
+func newReportPair(filtered, full []storagev1beta1.Match) reportPair {
+	p := reportPair{
+		loaded:       make(map[[5]string]bool, len(filtered)),
+		inFull:       make(map[[5]string]bool, len(full)),
+		filteredPURL: map[[4]string][]string{},
+		fullPURL:     map[[4]string]map[string]bool{},
+	}
+	for _, m := range filtered {
+		p.loaded[loadedKey(m)] = true
+		k := packageKey(m)
+		p.filteredPURL[k] = append(p.filteredPURL[k], m.Artifact.PURL)
+	}
+	for _, m := range full {
+		p.inFull[loadedKey(m)] = true
+		k := packageKey(m)
+		if p.fullPURL[k] == nil {
+			p.fullPURL[k] = map[string]bool{}
+		}
+		p.fullPURL[k][m.Artifact.PURL] = true
+	}
+	return p
+}
+
+// loadedState is "yes" only for a package the filtered report names with the
+// same PURL. When the filtered report names the same CVE, name, version and
+// type under another PURL, that is another package only if the full report
+// holds that PURL too; if it does not, or a PURL is missing on either side,
+// the reports may come from scans that write PURLs differently, and the
+// answer is "unknown" rather than a guess.
+func (p reportPair) loadedState(m storagev1beta1.Match, notLoaded prioritize.Loaded) (prioritize.Loaded, string) {
+	if p.loaded[loadedKey(m)] {
+		return prioritize.LoadedYes, ""
+	}
+	k := packageKey(m)
+	if purls := p.filteredPURL[k]; len(purls) > 0 {
+		if m.Artifact.PURL == "" {
+			return prioritize.LoadedUnknown, loadedReasonPURL
+		}
+		for _, purl := range purls {
+			if purl == "" || !p.fullPURL[k][purl] {
+				return prioritize.LoadedUnknown, loadedReasonPURL
+			}
+		}
+	}
+	if notLoaded == prioritize.LoadedUnknown {
+		return notLoaded, loadedReasonProfiling
+	}
+	return notLoaded, ""
+}
+
 func findingFromMatch(match storagev1beta1.Match, minSeverity vulnexposure.Severity, container string, loaded prioritize.Loaded) (prioritize.Finding, bool) {
 	if vulnexposure.ParseSeverity(match.Vulnerability.Severity) < minSeverity {
 		return prioritize.Finding{}, false
@@ -360,6 +439,8 @@ func findingFromMatch(match storagev1beta1.Match, minSeverity vulnexposure.Sever
 		ID:        match.Vulnerability.ID,
 		Package:   match.Artifact.Name,
 		Version:   match.Artifact.Version,
+		Type:      string(match.Artifact.Type),
+		PURL:      match.Artifact.PURL,
 		Severity:  match.Vulnerability.Severity,
 		Fixable:   vulnexposure.FixAvailable(match.Vulnerability),
 		Loaded:    loaded,
