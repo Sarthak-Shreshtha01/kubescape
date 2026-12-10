@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
 )
 
@@ -335,6 +337,13 @@ func (ksServer *KubescapeMcpserver) hardeningSuggestions(ctx context.Context, c 
 		}
 		h.Status = profile.Annotations[helpersv1.StatusMetadataKey]
 		h.Completion = profile.Annotations[helpersv1.CompletionMetadataKey]
+		// The comparison needs to know which container the profile describes;
+		// when it cannot, it returns nothing, which must not read as "no drift".
+		if note := uncomparedProfileNote(obj, w.Kind, h.Container); note != "" {
+			h.Note = note
+			out.Profiles = append(out.Profiles, h)
+			continue
+		}
 		for _, fix := range fixhandler.DetectProfileDrift(manifest, profile, w.Kind, h.Container, 0) {
 			h.Suggestions = append(h.Suggestions, explainSuggestion{Path: fix.FixPath.Path, Value: fix.FixPath.Value})
 		}
@@ -345,4 +354,39 @@ func (ksServer *KubescapeMcpserver) hardeningSuggestions(ctx context.Context, c 
 	}
 	sort.Slice(out.Profiles, func(i, j int) bool { return out.Profiles[i].Profile < out.Profiles[j].Profile })
 	return out, warnings
+}
+
+// uncomparedProfileNote says why a profile cannot be compared with the
+// workload, or returns "" when it can. The comparison
+// (fixhandler.DetectProfileDrift) finds the profile's container by the name
+// in its kubescape.io/workload-container-name label, or, without that label,
+// only when the workload has exactly one regular container.
+func uncomparedProfileNote(obj map[string]any, kind, container string) string {
+	podSpecPath := []string{"spec", "template", "spec"}
+	switch strings.ToLower(kind) {
+	case "pod":
+		podSpecPath = []string{"spec"}
+	case "cronjob":
+		podSpecPath = []string{"spec", "jobTemplate", "spec", "template", "spec"}
+	}
+	names := map[string][]string{}
+	for _, list := range []string{"containers", "initContainers"} {
+		items, _, _ := unstructured.NestedSlice(obj, append(append([]string(nil), podSpecPath...), list)...)
+		for _, item := range items {
+			if c, ok := item.(map[string]any); ok {
+				name, _ := c["name"].(string)
+				names[list] = append(names[list], name)
+			}
+		}
+	}
+	if container == "" {
+		if n := len(names["containers"]); n != 1 {
+			return fmt.Sprintf("the profile does not name its container (no %s label) and the workload has %d containers, so it was not compared", helpersv1.ContainerNameMetadataKey, n)
+		}
+		return ""
+	}
+	if !slices.Contains(names["containers"], container) && !slices.Contains(names["initContainers"], container) {
+		return fmt.Sprintf("the profile is for container %q, which the workload does not have now (it may have changed since the profile was recorded), so it was not compared", container)
+	}
+	return ""
 }

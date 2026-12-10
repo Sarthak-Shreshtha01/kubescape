@@ -364,6 +364,30 @@ func TestExplainWorkloadRiskHardening(t *testing.T) {
 		}, h.Suggestions)
 	})
 
+	// Which container a profile describes comes from its label; without
+	// it only a one-container workload can be compared. A profile that
+	// cannot be compared says so instead of showing an empty list.
+	t.Run("profile that cannot be compared", func(t *testing.T) {
+		unlabeled := containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)
+		delete(unlabeled.Labels, helpersv1.ContainerNameMetadataKey)
+		renamed := containerProfile("prod", "web", helpersv1.Completed, helpersv1.Full)
+		renamed.Labels[helpersv1.ContainerNameMetadataKey] = "old"
+
+		out := callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{unlabeled}}, objects, explainArgs("prod", "web", nil))
+		require.Len(t, out.Hardening.Profiles[0].Suggestions, 2, "one container: an unlabeled profile is compared")
+		require.Empty(t, out.Hardening.Profiles[0].Note)
+
+		two := deploymentWithContainer("prod", "web")
+		_ = unstructured.SetNestedSlice(two.Object, []any{map[string]any{"name": "app"}, map[string]any{"name": "sidecar"}}, "spec", "template", "spec", "containers")
+		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{unlabeled}}, []runtime.Object{two}, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
+		require.Contains(t, out.Hardening.Profiles[0].Note, "has 2 containers, so it was not compared")
+
+		out = callExplain(t, &explainFixture{reports: reports, profiles: []*storagev1.ContainerProfile{renamed}}, objects, explainArgs("prod", "web", nil))
+		require.Empty(t, out.Hardening.Profiles[0].Suggestions)
+		require.Contains(t, out.Hardening.Profiles[0].Note, `container "old", which the workload does not have now`)
+	})
+
 	t.Run("no profile", func(t *testing.T) {
 		out := callExplain(t, &explainFixture{reports: reports}, objects, explainArgs("prod", "web", nil))
 		require.Empty(t, out.Hardening.Profiles)
