@@ -383,7 +383,7 @@ The response contains:
 
 A workload that has stored reports but no rank returns `rank: null` and `not_ranked_because` (for example, none of its vulnerabilities reaches `min_severity`, or it no longer exists in the cluster). A workload that has no stored report returns a `RESOURCE_NOT_FOUND` error.
 
-Container profiles are found by the `kubescape.io/workload-kind` and `kubescape.io/workload-name` labels that node-agent sets. If the profiles cannot be read (for example, without permission to list `containerprofiles` in the workload's namespace), the workload is still ranked, and `hardening.note` says why there are no suggestions.
+Container profiles are found by the `kubescape.io/workload-kind` and `kubescape.io/workload-name` labels that node-agent sets. A profile is compared with the container its `kubescape.io/workload-container-name` label names. A profile without that label is compared only when the workload has exactly one regular container. When a profile cannot be compared, its `note` says why and its `suggestions` list is empty. If the profiles cannot be read (for example, without permission to list `containerprofiles` in the workload's namespace), the workload is still ranked, and `hardening.note` says why there are no suggestions.
 
 **Parameters:**
 | Parameter | Type | Required | Description |
@@ -395,6 +395,8 @@ Container profiles are found by the `kubescape.io/workload-kind` and `kubescape.
 | `rank_among` | string | No | `cluster` (default) ranks the workload among all workloads, as `what_to_fix_first` does with no namespace. `namespace` ranks it among the workloads of its own namespace. |
 | `limit` | number | No | Findings to return, 1 to 200 (default 20) |
 | `offset` | number | No | Findings to skip. Pass the previous response's `next_offset` to get the next page. |
+
+Every call ranks the stored reports again; nothing is kept between calls. If a report changes between two pages (a rescan, for example), a finding can appear on both pages or on neither, and `total` gives the count at the time of the latest call.
 
 **Example response (shortened):**
 ```json
